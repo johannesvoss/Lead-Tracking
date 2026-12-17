@@ -1,12 +1,12 @@
 import Papa from "papaparse";
 
-export type Channel = "Meta" | "Google" | "Website" | "Sonstige";
-const CHANNEL_ORDER: Channel[] = ["Meta", "Google", "Website", "Sonstige"];
+export type Channel = "Meta" | "Google" | "Nettside" | "Annet";
+const CHANNEL_ORDER: Channel[] = ["Meta", "Google", "Nettside", "Annet"];
 const CHANNEL_COLOR: Record<string, string> = {
   Meta: "var(--meta)",
   Google: "var(--google)",
-  Website: "var(--website)",
-  Sonstige: "var(--other)",
+  Nettside: "var(--website)",
+  Annet: "var(--other)",
 };
 /* Radix Colors, Step 9: blue, amber, violet, teal, tomato, pink, gold, gray */
 const PALETTE = ["#0090ff", "#ffc53d", "#6e56cf", "#12a594", "#e54d2e", "#d6409f", "#978365", "#8d8d8d"];
@@ -92,11 +92,11 @@ export function toChannel(raw: string, campaign = ""): Channel {
   const s = `${raw} ${campaign}`.toLowerCase();
   if (/\b(fb|ig|facebook|instagram|meta|messenger|whatsapp)\b/.test(s)) return "Meta";
   if (/(google|gclid|adwords|g-ads|gads|youtube|\bsea\b|\bppc\b)/.test(s)) return "Google";
-  if (/(web|site|seite|homepage|landing|formular|kontaktformular|organic|seo|direct)/.test(s)) return "Website";
-  return "Sonstige";
+  if (/(web|site|seite|nettside|hjemmeside|homepage|landing|formular|skjema|kontaktformular|organic|seo|direct)/.test(s)) return "Nettside";
+  return "Annet";
 }
 
-/** Versteht ISO (inkl. Meta-Format +0000), „17.12.2026 08:15“, „2026-12-17 08:15“ und „2026.12.17“. */
+/** Versteht ISO (auch Meta-Format +0000), „17.12.2026 08:15“, „2026-12-17 08:15“ und „2026.12.17“. */
 function parseDateRaw(s: string): Date | null {
   const ymd = s.match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})(?:[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
   if (ymd) return new Date(+ymd[1], +ymd[2] - 1, +ymd[3], +(ymd[4] ?? 0), +(ymd[5] ?? 0), +(ymd[6] ?? 0));
@@ -145,6 +145,7 @@ export function parseCsv(text: string): Parsed {
   const bySource = !!c.sourceRaw;
   let skipped = 0;
   const leads: Lead[] = [];
+  const ids = new Set<string>();
   rows.forEach((row, i) => {
     const d = parseDateT(get(row, "date"));
     if (!d) { skipped++; return; }
@@ -153,15 +154,19 @@ export function parseCsv(text: string): Parsed {
     const campaign = get(row, "campaign");
     const seller = get(row, "seller");
     const status = get(row, "status");
+    const dayKey = `${d.date.getFullYear()}-${d.date.getMonth() + 1}-${d.date.getDate()}`;
+    let id = `${dayKey}|${(get(row, "email") || get(row, "phone") || name).toLowerCase()}`;
+    for (let n = 2; ids.has(id); n++) id = id.replace(/#\d+$/, "") + `#${n}`;
+    ids.add(id);
     leads.push({
-      id: `${i}-${get(row, "email") || name}`,
+      id,
       row: i,
       date: d.date,
       hasTime: d.hasTime,
-      name: name || "Ohne Namen",
+      name: name || "Uten navn",
       email: get(row, "email"),
       phone: get(row, "phone"),
-      group: bySource ? toChannel(sourceRaw, campaign) : campaign || "Ohne Kampagne",
+      group: bySource ? toChannel(sourceRaw, campaign) : campaign || "Uten kampanje",
       sourceRaw, campaign, status,
       note: get(row, "note"),
       qualified: get(row, "qualified"),
@@ -179,26 +184,52 @@ export function parseCsv(text: string): Parsed {
   const groups = bySource ? CHANNEL_ORDER : [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([g]) => g);
   return {
     leads, columns: c, skipped, groups,
-    groupLabel: bySource ? "Kanal" : "Kampagne",
+    groupLabel: bySource ? "kanal" : "kampanje",
     dateOnly: leads.length > 0 && leads.every((l) => !l.hasTime),
   };
 }
 
-/** Lead noch offen = kein Spam und (falls es eine Verkäufer-Spalte gibt) niemandem zugeordnet, sonst Status leer/„Neu“. */
-export function isOpen(l: Lead, hasSellerCol: boolean) {
-  if (l.spam) return false;
-  return hasSellerCol ? !l.seller : !l.status || /^(neu|new|offen)/i.test(l.status);
+export const isYes = (v: string) => /^(ja|yes|y|true|1|x)$/i.test(v.trim());
+export const isNo = (v: string) => /^(nei|nein|no|n|false|0)$/i.test(v.trim());
+
+/**
+ * „Trenger oppfølging“ = kein Spam, nicht abgelehnt („Kvalifisert lead = Nei“) und –
+ * falls es eine Verkäufer-Spalte gibt – noch keinem Verkäufer zugeordnet; sonst Status leer/„Ny“.
+ */
+export function needsFollowUp(l: Lead, hasSellerCol: boolean) {
+  if (l.spam || isNo(l.qualified)) return false;
+  return hasSellerCol ? !l.seller : !l.status || /^(ny|neu|new|offen|åpen)/i.test(l.status);
 }
 
-/** Macht aus einem normalen Google-Sheets-Link einen CSV-Link. Veröffentlichte Links bleiben unverändert. */
-export function toCsvUrl(url: string) {
+/** Telefonnummer für Anzeige und tel:-Link. Norwegische 8-stellige Nummern bekommen +47, lange Nummern ohne + ein +. */
+export function formatPhone(raw: string) {
+  const t = raw.trim();
+  const digits = t.replace(/[^\d]/g, "");
+  if (!digits) return { display: t, tel: "" };
+  let intl = t.startsWith("+") ? digits : t.startsWith("00") ? digits.slice(2) : digits.length === 8 ? `47${digits}` : digits;
+  if (!t.startsWith("+") && !t.startsWith("00") && digits.length < 8) intl = "";
+  if (!intl) return { display: t, tel: digits };
+  const display = intl.startsWith("47") && intl.length === 10
+    ? `+47 ${intl.slice(2, 5)} ${intl.slice(5, 7)} ${intl.slice(7)}`
+    : `+${intl}`;
+  return { display, tel: `+${intl}` };
+}
+
+/**
+ * CSV-Adressen, die für einen Google-Sheets-Link der Reihe nach probiert werden:
+ * 1) export: liefert die Werte genau wie im Blatt.
+ * 2) gviz: Reserve. Kann Zellen leeren, die nicht zum Datentyp der Spalte passen.
+ * Veröffentlichte Links (…/pub?…output=csv) und andere CSV-Links werden unverändert genutzt.
+ */
+export function csvUrls(url: string): string[] {
   const u = url.trim();
-  if (!u) return u;
-  if (/\/pub\?/.test(u) || /output=csv|format=csv|out:csv/.test(u)) return u;
+  if (!u) return [];
+  if (/\/pub\?|\/pub$|output=csv|format=csv|out:csv/.test(u)) return [u];
   const m = u.match(/docs\.google\.com\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
-  if (!m) return u;
+  if (!m) return [u];
   const gid = u.match(/[#&?]gid=(\d+)/)?.[1] ?? "0";
-  return `https://docs.google.com/spreadsheets/d/${m[1]}/gviz/tq?tqx=out:csv&gid=${gid}`;
+  const base = `https://docs.google.com/spreadsheets/d/${m[1]}`;
+  return [`${base}/export?format=csv&gid=${gid}`, `${base}/gviz/tq?tqx=out:csv&headers=1&gid=${gid}`];
 }
 
 /* ---------- Briefing-Fenster ---------- */
@@ -243,27 +274,27 @@ export function inRange(l: Lead, from: Date, to: Date | null) {
   return d >= +startOfDay(from) && (!to || d < +startOfDay(to));
 }
 
-/* ---------- Beispieldaten ---------- */
+/* ---------- Beispieldaten (norwegisch) ---------- */
 
 export function demoCsv(now = new Date()) {
   let seed = 7;
   const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
   const pickArr = <T,>(a: T[]) => a[Math.floor(rnd() * a.length)];
-  const first = ["Lena", "Jonas", "Mia", "Felix", "Sophie", "Paul", "Emma", "Lukas", "Hannah", "Leon", "Marie", "Tim", "Clara", "Noah", "Laura", "Ben", "Julia", "Elias"];
-  const last = ["Schneider", "Becker", "Wagner", "Hoffmann", "Schulz", "Koch", "Richter", "Klein", "Wolf", "Neumann", "Braun", "Zimmermann", "Krüger", "Hartmann"];
+  const first = ["Ola", "Kari", "Lars", "Ingrid", "Per", "Silje", "Magnus", "Nora", "Erik", "Ida", "Jonas", "Marte", "Henrik", "Emma", "Sindre", "Thea"];
+  const last = ["Hansen", "Johansen", "Olsen", "Larsen", "Andersen", "Pedersen", "Nilsen", "Kristiansen", "Berg", "Haugen", "Bakken", "Lunde", "Moen", "Dahl"];
   const src: [string, string][] = [
-    ["fb", "Winteraktion – Lead Ad"], ["ig", "Winteraktion – Story"], ["fb", "Retargeting Dezember"],
-    ["Google Ads", "Suche – Marke"], ["Google Ads", "Suche – Beratung"], ["Website", "Kontaktformular"],
-    ["Website", "Rückruf-Wunsch"], ["Empfehlung", ""],
+    ["fb", "Vinterkampanje – leadannonse"], ["ig", "Vinterkampanje – story"], ["fb", "Retargeting desember"],
+    ["Google Ads", "Søk – merkevare"], ["Google Ads", "Søk – rådgivning"], ["Nettside", "Kontaktskjema"],
+    ["Nettside", "Ring meg"], ["Anbefaling", ""],
   ];
   const weights = [5, 3, 2, 4, 3, 4, 2, 1];
   const total = weights.reduce((a, b) => a + b, 0);
   const pick = () => { let r = rnd() * total; for (let i = 0; i < weights.length; i++) if ((r -= weights[i]) < 0) return src[i]; return src[0]; };
-  const notes = ["Bitte um Rückruf ab 17 Uhr", "Interesse am Angebot", "Preisliste gewünscht", "", "", "Termin vor Ort möglich?", ""];
-  const wishes = ["Kaufen", "Mieten", "Beratung", "Kaufen, Beratung", "Mieten, Beratung", ""];
-  const sellers = ["", "", "", "Anna", "Markus", "Stefan", "Spam"];
-  const rows = [["created_time", "full_name", "email", "phone_number", "platform", "campaign_name", "Interesse", "Qualifiziert", "Verkäufer", "Status", "Nachricht", "Ort"]];
-  const towns = ["Hamburg", "Kiel", "Lübeck", "Bremen", "Oldenburg", "Husum"];
+  const notes = ["Ring etter kl. 17", "Interessert i tilbudet", "Ønsker prisliste", "", "", "Mulig med befaring?", ""];
+  const wishes = ["Kjøpe", "Leie", "Rådgivning", "Kjøpe, Rådgivning", "Leie, Rådgivning", ""];
+  const sellers = ["", "", "", "Anne", "Martin", "Stian", "Spam"];
+  const towns = ["2150 Årnes", "3277 Steinsholt", "6800 Førde", "7500 Stjørdal", "2380 Brumunddal", "4340 Bryne"];
+  const rows = [["created_time", "full_name", "email", "phone_number", "platform", "campaign_name", "Ønsker", "Kvalifisert", "Selger", "Status", "Kommentar", "Sted"]];
   const fmt = (d: Date) => {
     const p = (n: number) => String(n).padStart(2, "0");
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:00`;
@@ -277,10 +308,10 @@ export function demoCsv(now = new Date()) {
     const fresh = hoursAgo < 30;
     const seller = fresh ? "" : pickArr(sellers);
     rows.push([
-      fmt(d), `${f} ${l}`, `${f}.${l}@example.de`.toLowerCase().replace("ü", "ue"),
-      `+49 15${Math.floor(rnd() * 9)} ${Math.floor(1e6 + rnd() * 8e6)}`, s, c, pickArr(wishes),
-      seller === "Spam" ? "Nein" : fresh ? "" : pickArr(["Ja", "Nein", ""]), seller,
-      seller && seller !== "Spam" ? pickArr(["Kontaktiert", "Termin", ""]) : "", pickArr(notes), pickArr(towns),
+      fmt(d), `${f} ${l}`, `${f}.${l}@example.no`.toLowerCase(),
+      `47${Math.floor(40000000 + rnd() * 59999999)}`, s, c, pickArr(wishes),
+      seller === "Spam" ? "Nei" : pickArr(["Ja", "Nei", ""]), seller,
+      seller && seller !== "Spam" ? pickArr(["Kontaktet", "Møte avtalt", ""]) : "", pickArr(notes), pickArr(towns),
     ]);
   }
   return Papa.unparse(rows);
