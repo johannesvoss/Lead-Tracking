@@ -14,8 +14,9 @@ import {
   Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
 import {
-  csvUrls, DEFAULT_SETTINGS, demoCsv, formatPhone, groupColor, inRange, isNo, isYes, lastBriefing,
-  needsFollowUp, nextBriefing, parseCsv, previousBriefing, startOfDay, type Lead, type Settings,
+  csvUrls, DEFAULT_SETTINGS, demoCsv, formatPhone, groupColor, htmlviewUrl, inRange, isLeadTab, isNo, isYes,
+  lastBriefing, mergeParsed, needsFollowUp, nextBriefing, parseCsv, parseTabs, previousBriefing, sheetId, startOfDay,
+  tabLabel, type Lead, type Settings, type Tab,
 } from "@/lib/leads";
 import { cn } from "@/lib/utils";
 
@@ -109,9 +110,9 @@ async function notify(title: string, body: string) {
   try { new Notification(title, opts); } catch { /* Sandbox */ }
 }
 
-async function fetchCsv(url: string) {
+async function fetchCsv(url: string, gid?: string) {
   let lastErr: Error = new Error("Ingen lenke");
-  for (const u of csvUrls(url)) {
+  for (const u of csvUrls(url, gid)) {
     try {
       const r = await fetch(u, { cache: "no-store" });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -123,12 +124,50 @@ async function fetchCsv(url: string) {
   throw lastErr;
 }
 
+/** Ein geladenes Blatt (oder eine einzelne CSV-Datei, dann ohne label). */
+type SheetData = { key: string; label: string; csv: string };
+
+/**
+ * Lädt eine Google-Tabelle mit allen Lead-Blättern.
+ * Blätter werden über die htmlview-Seite erkannt; klappt das nicht, wird nur das Blatt aus dem Link geladen.
+ */
+async function loadSheets(url: string, selected: string[] | null): Promise<{ tabs: Tab[]; data: SheetData[]; failed: string[] }> {
+  const id = sheetId(url);
+  let tabs: Tab[] = [];
+  if (id) {
+    try {
+      const r = await fetch(htmlviewUrl(id), { cache: "no-store" });
+      if (r.ok) tabs = parseTabs(await r.text());
+    } catch { /* Fallback unten */ }
+  }
+  if (!tabs.length) return { tabs: [], data: [{ key: "csv", label: "", csv: await fetchCsv(url) }], failed: [] };
+  const auto = !selected;
+  const wanted = auto ? tabs.filter((t) => isLeadTab(t.name)) : tabs.filter((t) => selected!.includes(t.gid));
+  const results = await Promise.allSettled(wanted.map(async (t) => ({ key: t.gid, label: tabLabel(t.name), csv: await fetchCsv(url, t.gid) })));
+  const data: SheetData[] = [];
+  const failed: string[] = [];
+  let firstErr: unknown = null;
+  results.forEach((r, i) => {
+    if (r.status === "rejected") { failed.push(wanted[i].name); firstErr ??= r.reason; return; }
+    // automatisch nur Blätter mit Datumsspalte (Lead-Listen), keine Übersichten
+    if (auto && !parseCsv(r.value.csv).columns.date) return;
+    data.push(r.value);
+  });
+  if (!data.length && firstErr) throw firstErr;
+  return { tabs, data, failed };
+}
+
+const parseData = (data: SheetData[]) =>
+  data.length ? mergeParsed(data.map((d) => parseCsv(d.csv, d.label ? { group: d.label, key: d.key } : {}))) : parseCsv("");
+
 type Source = { kind: "demo" } | { kind: "url" } | { kind: "file"; name: string };
 type View = "briefing" | "since" | "followup" | "all";
 
 export default function App() {
   const [settings, setSettings] = useState<Settings>(() => ({ ...DEFAULT_SETTINGS, ...store.get("lb.settings", {}) }));
-  const [csv, setCsv] = useState<string>(() => store.get("lb.csv", ""));
+  const [data, setData] = useState<SheetData[]>(() => store.get("lb.data", [] as SheetData[]));
+  const [tabs, setTabs] = useState<Tab[]>(() => store.get("lb.tabs", [] as Tab[]));
+  const [warning, setWarning] = useState("");
   const [source, setSource] = useState<Source>(() => store.get("lb.source", { kind: "demo" } as Source));
   const [seen, setSeen] = useState<string[] | null>(() => store.get<string[] | null>("lb.seen", null));
   const [loadedAt, setLoadedAt] = useState<Date | null>(null);
@@ -148,14 +187,14 @@ export default function App() {
   useEffect(() => store.set("lb.seen", seen), [seen]);
 
   // Demo-Daten nur beim Laden neu erzeugen, nicht bei jedem Uhr-Tick
-  const parseKey = source.kind === "demo" ? `demo-${loadedAt?.getTime() ?? 0}` : csv;
+  const parseKey = source.kind === "demo" ? `demo-${loadedAt?.getTime() ?? 0}` : data;
   const parsed = useMemo(
-    () => parseCsv(source.kind === "demo" ? demoCsv(new Date()) : csv),
+    () => (source.kind === "demo" ? parseCsv(demoCsv(new Date())) : parseData(data)),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [parseKey, source.kind],
   );
   const { leads, groups, groupLabel, columns, dateOnly } = parsed;
-  const hasSeller = !!columns.seller;
+  const hasHandled = !!(columns.seller || columns.contacted);
   const hasQualified = !!columns.qualified;
 
   const loadingRef = useRef(false);
@@ -164,12 +203,15 @@ export default function App() {
     if (loadingRef.current) return;
     loadingRef.current = true; setLoading(true);
     try {
-      const t = await fetchCsv(settings.url);
-      setCsv(t); store.set("lb.csv", t); setLoadedAt(new Date()); setError("");
+      const res = await loadSheets(settings.url, settings.tabs);
+      setData(res.data); store.set("lb.data", res.data);
+      if (res.tabs.length) { setTabs(res.tabs); store.set("lb.tabs", res.tabs); }
+      setWarning(res.failed.length ? `Disse fanene kunne ikke lastes: ${res.failed.join(", ")}.` : "");
+      setLoadedAt(new Date()); setError("");
     } catch (e) {
       setError(`Kunne ikke laste regnearket (${(e as Error).message}).`);
     } finally { loadingRef.current = false; setLoading(false); }
-  }, [source.kind, settings.url]);
+  }, [source.kind, settings.url, settings.tabs?.join(",")]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Laden: beim Start, im Intervall und wenn das Fenster wieder sichtbar wird
   useEffect(() => { load(); }, [load]);
@@ -195,7 +237,7 @@ export default function App() {
   const inBriefing = valid.filter((l) => inRange(l, windowStart, briefing));
   const since = valid.filter((l) => inRange(l, briefing, null));
   const prevWindow = valid.filter((l) => inRange(l, previousBriefing(windowStart, settings), windowStart));
-  const followUp = valid.filter((l) => needsFollowUp(l, hasSeller));
+  const followUp = valid.filter((l) => needsFollowUp(l));
   const last30 = valid.filter((l) => +now - +l.date < 30 * 864e5);
   const qualified30 = last30.filter((l) => isYes(l.qualified)).length;
   const seenSet = useMemo(() => new Set(seen ?? []), [seen]);
@@ -233,7 +275,7 @@ export default function App() {
     .filter((l) => group === "alle" || l.group === group)
     .filter((l) => !q || [l.name, l.email, l.phone, l.campaign, l.note, l.sourceRaw, l.seller, l.location, l.status, ...l.wishes].join(" ").toLowerCase().includes(q.toLowerCase()));
 
-  const waiting = source.kind === "url" && !loadedAt && !csv;
+  const waiting = source.kind === "url" && !loadedAt && !data.length;
   const greeting = now.getHours() < 10 ? "God morgen" : now.getHours() < 18 ? "God dag" : "God kveld";
   const delta = inBriefing.length - prevWindow.length;
   // Briefing-Leads zuerst; bei wenigen mit den zuletzt eingegangenen auf 4 auffüllen
@@ -291,10 +333,16 @@ export default function App() {
             <Button size="sm" variant="outline" onClick={askPermission}>Slå på varsler</Button>
           </Notice>
         )}
+        {warning && !error && (
+          <div role="status" className="flex items-start gap-3 rounded-xl border p-4 text-sm">
+            <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+            <span>{warning}</span>
+          </div>
+        )}
         {error && (
           <div role="alert" className="flex items-start gap-3 rounded-xl border border-destructive/40 bg-destructive/5 p-4 text-sm">
             <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-destructive" />
-            <span>{error} {csv ? "Viser sist lastede versjon." : "Sjekk at lenken er riktig og at regnearket er delt med «Alle med lenken»."}</span>
+            <span>{error} {data.length ? "Viser sist lastede versjon." : "Sjekk at lenken er riktig og at regnearket er delt med «Alle med lenken»."}</span>
           </div>
         )}
 
@@ -347,7 +395,7 @@ export default function App() {
               hint={since.length ? `sist: ${when(since[0], now)}` : "ingenting nytt ennå"} accent={since.length > 0}
               onClick={() => { setView("since"); setGroup("alle"); document.getElementById("leads")?.scrollIntoView({ behavior: "smooth" }); }} />
             <Stat title="Trenger oppfølging" value={followUp.length}
-              hint={hasSeller ? `uten selger${hasQualified ? ", ikke avvist" : ""}, uten spam` : "status tom eller «Ny»"}
+              hint={hasHandled ? `ingen selger og ikke ringt${hasQualified ? ", ikke avvist" : ""}, uten spam` : "status tom eller «Ny»"}
               onClick={showFollowUp} />
             <Stat title="Siste 30 dager" value={last30.length}
               hint={hasQualified ? `hvorav ${qualified30} kvalifisert` : `neste briefing ${until(next, now)}`} icon={<BellIcon />} />
@@ -409,7 +457,7 @@ export default function App() {
             ) : (
               <ul className="divide-y rounded-lg border">
                 {list.slice(0, 200).map((l) => (
-                  <LeadRow key={l.id} l={l} now={now} fresh={isFresh(l)} color={color(l.group)} hasSeller={hasSeller} />
+                  <LeadRow key={l.id} l={l} now={now} fresh={isFresh(l)} color={color(l.group)} />
                 ))}
               </ul>
             )}
@@ -422,16 +470,18 @@ export default function App() {
 
       <SettingsDialog
         open={open} onOpenChange={setOpen} settings={settings} source={source} columns={columns} skipped={parsed.skipped}
+        tabs={tabs} activeTabs={data.map((d) => d.key)}
         canInstall={canInstall} installed={installed} onInstall={install} perm={perm} onAskPermission={askPermission}
         onSave={(s, src, fileText) => {
           const changed = src.kind !== source.kind || s.url !== settings.url || fileText != null;
           setSettings(s);
-          if (fileText != null) { setCsv(fileText); store.set("lb.csv", fileText); }
-          if (changed) { setSeen(null); setError(""); }
-          if (src.kind === "url" && changed) { setCsv(""); setLoadedAt(null); }
+          const tabsChanged = (s.tabs ?? []).join(",") !== (settings.tabs ?? []).join(",") || (s.tabs === null) !== (settings.tabs === null);
+          if (fileText != null) { const d = [{ key: "file", label: "", csv: fileText }]; setData(d); store.set("lb.data", d); }
+          if (changed) { setSeen(null); setError(""); setWarning(""); }
+          if (src.kind === "url" && s.url !== settings.url) { setData([]); setTabs([]); setLoadedAt(null); }
           setSource(src);
           if (src.kind !== "url") setLoadedAt(new Date());
-          else if (!changed) load();
+          else if (!changed && !tabsChanged) load();
         }}
       />
     </div>
@@ -554,8 +604,11 @@ function Timeline({ leads, now, groups, color, groupLabel }: {
   );
 }
 
-function LeadRow({ l, now, fresh, color, hasSeller }: { l: Lead; now: Date; fresh: boolean; color: string; hasSeller: boolean }) {
+const host = (u: string) => { try { return new URL(u).hostname.replace(/^(www|l|lm|m)\./, ""); } catch { return u; } };
+
+function LeadRow({ l, now, fresh, color }: { l: Lead; now: Date; fresh: boolean; color: string }) {
   const phone = formatPhone(l.phone);
+  const via = l.sourceRaw && l.sourceRaw !== l.group ? host(l.sourceRaw) : "";
   return (
     <li className={cn("grid gap-3 p-4 sm:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] sm:gap-4", l.spam && "opacity-50")}>
       <div className="flex min-w-0 items-start gap-3">
@@ -569,7 +622,7 @@ function LeadRow({ l, now, fresh, color, hasSeller }: { l: Lead; now: Date; fres
             {!l.spam && isNo(l.qualified) && <Badge variant="outline" className="text-muted-foreground">Ikke kvalifisert</Badge>}
           </div>
           <div className="text-sm text-muted-foreground">
-            {when(l, now)} · {l.group}{l.sourceRaw && l.campaign ? ` · ${l.campaign}` : ""}
+            {when(l, now)} · {l.group}{l.campaign && l.campaign !== l.group ? ` · ${l.campaign}` : ""}{via ? ` · via ${via}` : ""}
           </div>
           {(l.herd || l.wishes.length > 0) && (
             <div className="flex flex-wrap gap-1.5">
@@ -582,11 +635,12 @@ function LeadRow({ l, now, fresh, color, hasSeller }: { l: Lead; now: Date; fres
         </div>
       </div>
       <div className="flex min-w-0 flex-col gap-1.5 pl-5.5 text-sm sm:pl-0">
-        {hasSeller && !l.spam && (
+        {l.handled !== null && !l.spam && (
           <div>
             {l.seller ? <Badge variant="secondary">Selger: {l.seller}</Badge>
-              : isNo(l.qualified) ? <Badge variant="outline" className="text-muted-foreground">Ingen selger</Badge>
-              : <Badge variant="outline" className="border-fresh text-fresh">Ikke tildelt</Badge>}
+              : l.handled ? <Badge variant="secondary"><CheckIcon /> Kunden er ringt</Badge>
+              : isNo(l.qualified) ? <Badge variant="outline" className="text-muted-foreground">Ikke fulgt opp</Badge>
+              : <Badge variant="outline" className="border-fresh text-fresh">Ikke fulgt opp</Badge>}
           </div>
         )}
         {l.phone && (
@@ -615,12 +669,13 @@ function LeadRow({ l, now, fresh, color, hasSeller }: { l: Lead; now: Date; fres
 
 const COLUMN_LABELS: Record<string, string> = {
   date: "Dato", name: "Navn", email: "E-post", phone: "Telefon", sourceRaw: "Kilde/kanal", campaign: "Kampanje",
-  qualified: "Kvalifisert", seller: "Selger", herd: "Besetning", wishes: "Ønsker", status: "Status", note: "Kommentar", location: "Sted",
+  qualified: "Kvalifisert", seller: "Selger", contacted: "Kunde ringt", herd: "Besetning", wishes: "Ønsker", status: "Status", note: "Kommentar", location: "Sted",
 };
 
 function SettingsDialog({
-  open, onOpenChange, settings, source, columns, skipped, onSave, canInstall, installed, onInstall, perm, onAskPermission,
+  open, onOpenChange, settings, source, columns, skipped, onSave, canInstall, installed, onInstall, perm, onAskPermission, tabs, activeTabs,
 }: {
+  tabs: Tab[]; activeTabs: string[];
   open: boolean; onOpenChange: (o: boolean) => void; settings: Settings; source: Source;
   columns: Record<string, string | undefined>; skipped: number;
   onSave: (s: Settings, src: Source, fileText?: string) => void;
@@ -648,7 +703,8 @@ function SettingsDialog({
             const url = s.url.trim();
             const src: Source = file ? { kind: "file", name: file.name } : url ? { kind: "url" } : source.kind === "file" ? source : { kind: "demo" };
             const refreshMinutes = Math.min(120, Math.max(1, Math.round(+refresh) || 5));
-            onSave({ ...s, url: file ? "" : url, refreshMinutes }, src, file?.text);
+            const tabsSel = url !== settings.url ? null : s.tabs;
+            onSave({ ...s, url: file ? "" : url, refreshMinutes, tabs: tabsSel }, src, file?.text);
             onOpenChange(false);
           }}
         >
@@ -657,9 +713,31 @@ function SettingsDialog({
             <Input id="url" type="url" value={s.url} onChange={(e) => setS({ ...s, url: e.target.value })} placeholder="https://docs.google.com/spreadsheets/d/…" />
             <p className="text-xs text-muted-foreground">
               Delingslenke («Alle med lenken: Leser») eller <b>Fil → Del → Publiser på nettet</b> som CSV.
-              Har regnearket flere faner, kopier lenken mens riktig fane er åpen (den inneholder <code>gid=…</code>).
+              Alle faner med leads hentes automatisk.
             </p>
           </div>
+
+          {source.kind === "url" && tabs.length > 0 && s.url === settings.url && (
+            <fieldset className="grid gap-2 rounded-lg border p-3 text-sm">
+              <legend className="px-1 font-medium">Faner med leads</legend>
+              <p className="text-xs text-muted-foreground">
+                {s.tabs === null ? "Velges automatisk: alle faner med dato-kolonne, uten søkere og oversikter." : "Valgt manuelt."}
+                {s.tabs !== null && <> <button type="button" className="underline" onClick={() => setS({ ...s, tabs: null })}>Velg automatisk</button></>}
+              </p>
+              {tabs.map((t) => {
+                const on = s.tabs === null ? activeTabs.includes(t.gid) : s.tabs.includes(t.gid);
+                return (
+                  <div key={t.gid} className="flex items-center justify-between gap-3">
+                    <Label htmlFor={`fane-${t.gid}`} className="font-normal">{t.name}</Label>
+                    <Switch id={`fane-${t.gid}`} checked={on} onCheckedChange={(v) => {
+                      const cur = s.tabs ?? activeTabs.filter((g) => tabs.some((x) => x.gid === g));
+                      setS({ ...s, tabs: v ? [...new Set([...cur, t.gid])] : cur.filter((g) => g !== t.gid) });
+                    }} />
+                  </div>
+                );
+              })}
+            </fieldset>
+          )}
 
           <div className="grid gap-2">
             <Label htmlFor="fil">… eller last inn en CSV-fil</Label>

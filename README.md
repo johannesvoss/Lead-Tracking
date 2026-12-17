@@ -13,11 +13,13 @@ In der App auf ⚙️ → Link zur Google-Tabelle einfügen. Möglich sind:
 
 Der Link wird nur lokal im Browser gespeichert, nicht im Repository.
 
+**Mehrere Tabellenblätter:** Die App liest alle Blätter der Tabelle und nimmt automatisch jedes Blatt mit Datumsspalte als eigenen Kanal (z. B. „Fra Meta“ → *Meta*, „Fra nettside“ → *Nettside*, „Service eller deler“). Blätter mit Bewerbern („Søkere …“) oder Übersichten („… oversikt“) werden ausgelassen. In den Einstellungen unter *Faner med leads* lässt sich die Auswahl ändern.
+
 Spalten werden automatisch erkannt (Deutsch, Englisch, Norwegisch, Meta-Lead-Export), z. B.
 `Navn`, `Telefon`, `Epost`, `Kampanje`, `Kvalifisert lead`, `Selger`, `Beseting`, `Kunden ønsker`, `Sted`, `Status`.
 Eine Datumsspalte ohne bekannten Namen wird am Inhalt erkannt (`2026.12.16`, `16.12.2026`, ISO).
 Zeilen mit „Spam“ oder „Dobbeltregistrert“ bei Verkäufer/Status zählen nicht mit.
-**Trenger oppfølging** = kein Spam, nicht als „Kvalifisert lead = Nei“ abgelehnt und noch keinem Verkäufer (`Selger`) zugeordnet.
+**Trenger oppfølging** = kein Spam/Test, nicht als „Kvalifisert lead = Nei“ abgelehnt, kein Verkäufer (`Selger`) eingetragen und kein Anrufdatum (`Kunden ringt dato`).
 
 ## Als Desktop-App mit Autostart (Windows)
 1. https://johannesvoss.github.io/Lead-Tracking/ in **Edge** oder **Chrome** öffnen.
