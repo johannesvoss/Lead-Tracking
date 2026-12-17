@@ -16,6 +16,19 @@ Spalten werden automatisch erkannt (Deutsch, Englisch, Norwegisch, Meta-Lead-Exp
 Eine Datumsspalte ohne bekannten Namen wird am Inhalt erkannt (`2026.12.16`, `16.12.2026`, ISO).
 Zeilen mit „Spam“ oder „Dobbeltregistrert“ bei Verkäufer/Status zählen nicht mit.
 
+## Als Desktop-App mit Autostart (Windows)
+1. https://johannesvoss.github.io/Lead-Tracking/ in **Edge** oder **Chrome** öffnen.
+2. In der Adressleiste auf das Installieren-Symbol klicken (oder in der App auf „Als App installieren“).
+   Die App bekommt ein eigenes Fenster, ein Startmenü- und Taskleisten-Symbol.
+3. Autostart einschalten:
+   - **Edge:** `edge://apps` → bei „Lead-Briefing“ auf ⋯ → „Beim Gerätestart automatisch starten“
+   - **Chrome:** `chrome://apps` → Rechtsklick auf „Lead-Briefing“ → „App beim Anmelden starten“
+
+   (Die genaue Beschriftung kann je nach Browser-Version leicht abweichen.)
+   Alternativ: Win + R → `shell:startup` → eine Verknüpfung der App aus dem Startmenü in diesen Ordner ziehen.
+
+Updates kommen automatisch: Jeder Push auf `main` ist beim nächsten Start der App da.
+
 ## Lokal starten
 ```bash
 npm install

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  BellIcon, CheckIcon, ClockIcon, EnvelopeClosedIcon, ExclamationTriangleIcon, GearIcon,
+  BellIcon, CheckIcon, ClockIcon, DesktopIcon, DownloadIcon, EnvelopeClosedIcon, ExclamationTriangleIcon, GearIcon,
   MagnifyingGlassIcon, MobileIcon, ReloadIcon, SewingPinIcon, SunIcon, TableIcon, UploadIcon,
 } from "@radix-ui/react-icons";
 import { Button } from "@/components/ui/button";
@@ -54,6 +54,41 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
 const yes = (v: string) => /^(ja|yes|y|true|1|x)$/i.test(v);
 const no = (v: string) => /^(nei|nein|no|n|false|0)$/i.test(v);
 
+/* ---------- Installation als Desktop-App (PWA) ---------- */
+type InstallEvent = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> };
+const isStandalone = () =>
+  typeof matchMedia !== "undefined" && (matchMedia("(display-mode: standalone)").matches || matchMedia("(display-mode: window-controls-overlay)").matches);
+
+function useInstall() {
+  const [evt, setEvt] = useState<InstallEvent | null>(null);
+  const [installed, setInstalled] = useState(isStandalone);
+  useEffect(() => {
+    const onPrompt = (e: Event) => { e.preventDefault(); setEvt(e as InstallEvent); };
+    const onInstalled = () => { setInstalled(true); setEvt(null); };
+    addEventListener("beforeinstallprompt", onPrompt);
+    addEventListener("appinstalled", onInstalled);
+    return () => { removeEventListener("beforeinstallprompt", onPrompt); removeEventListener("appinstalled", onInstalled); };
+  }, []);
+  const install = async () => {
+    if (!evt) return;
+    await evt.prompt();
+    const { outcome } = await evt.userChoice;
+    if (outcome === "accepted") setInstalled(true);
+    setEvt(null);
+  };
+  return { canInstall: !!evt && !installed, installed, install };
+}
+
+async function notify(title: string, body: string) {
+  if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+  const opts = { body, icon: "./icons/icon-192.png", badge: "./icons/icon-192.png", tag: "briefing" };
+  try {
+    const reg = await navigator.serviceWorker?.getRegistration();
+    if (reg) return void (await reg.showNotification(title, opts));
+  } catch { /* Fallback unten */ }
+  try { new Notification(title, opts); } catch { /* Sandbox */ }
+}
+
 type Source = { kind: "demo" } | { kind: "url" } | { kind: "file"; name: string };
 type View = "briefing" | "since" | "open" | "all";
 
@@ -70,6 +105,7 @@ export default function App() {
   const [view, setView] = useState<View>("briefing");
   const [group, setGroup] = useState<string>("alle");
   const [q, setQ] = useState("");
+  const { canInstall, installed, install } = useInstall();
 
   useEffect(() => store.set("lb.settings", settings), [settings]);
   useEffect(() => store.set("lb.source", source), [source]);
@@ -136,9 +172,7 @@ export default function App() {
     const key = `lb.notified.${+briefing}`;
     if (!settings.notify || store.get(key, false) || +now - +briefing > 6 * 3600e3) return;
     store.set(key, true);
-    if (typeof Notification !== "undefined" && Notification.permission === "granted") {
-      try { new Notification("Lead-Briefing", { body: `${plural(inBriefing.length, "neuer Lead", "neue Leads")} · ${period}` }); } catch { /* Sandbox */ }
-    }
+    notify("Lead-Briefing", `${plural(inBriefing.length, "neuer Lead", "neue Leads")} · ${period}`);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [+briefing, settings.notify]);
 
@@ -168,6 +202,11 @@ export default function App() {
               {` · nächstes Briefing ${until(next, now)}`}
             </div>
           </div>
+          {canInstall && (
+            <Button variant="outline" onClick={install} className="hidden sm:inline-flex">
+              <DownloadIcon /> Als App installieren
+            </Button>
+          )}
           <Button variant="outline" size="icon" onClick={load} aria-label="Neu laden" disabled={loading}>
             <ReloadIcon className={cn("size-4", loading && "animate-spin")} />
           </Button>
@@ -312,6 +351,7 @@ export default function App() {
 
       <SettingsDialog
         open={open} onOpenChange={setOpen} settings={settings} source={source} columns={columns} skipped={parsed.skipped}
+        canInstall={canInstall} installed={installed} onInstall={install}
         onSave={(s, src, fileText) => {
           const changed = src.kind !== source.kind || s.url !== settings.url || fileText != null;
           setSettings(s);
@@ -478,8 +518,9 @@ const COLUMN_LABELS: Record<string, string> = {
 };
 
 function SettingsDialog({
-  open, onOpenChange, settings, source, columns, skipped, onSave,
+  open, onOpenChange, settings, source, columns, skipped, onSave, canInstall, installed, onInstall,
 }: {
+  canInstall: boolean; installed: boolean; onInstall: () => void;
   open: boolean; onOpenChange: (o: boolean) => void; settings: Settings; source: Source;
   columns: Record<string, string | undefined>; skipped: number;
   onSave: (s: Settings, src: Source, fileText?: string) => void;
@@ -558,6 +599,21 @@ function SettingsDialog({
                   try { setPerm(await Notification.requestPermission()); } catch { /* Sandbox */ }
                 }
               }} />
+          </div>
+
+          <div className="grid gap-3 rounded-lg border p-3 text-sm">
+            <div className="flex items-center gap-2 font-medium"><DesktopIcon /> Desktop-App &amp; Autostart</div>
+            {installed ? (
+              <p className="text-muted-foreground">Läuft als installierte App.</p>
+            ) : canInstall ? (
+              <Button type="button" variant="secondary" onClick={onInstall} className="w-fit"><DownloadIcon /> Als App installieren</Button>
+            ) : (
+              <p className="text-muted-foreground">In Edge oder Chrome öffnen, dann in der Adressleiste auf das Installieren-Symbol klicken (oder Menü ⋯ → Apps → „Diese Website als App installieren“).</p>
+            )}
+            <ol className="grid list-decimal gap-1 pl-5 text-muted-foreground">
+              <li><b className="text-foreground">Edge:</b> <code>edge://apps</code> öffnen → bei „Lead-Briefing“ auf ⋯ → <b className="text-foreground">„Beim Gerätestart automatisch starten“</b>.</li>
+              <li><b className="text-foreground">Chrome:</b> <code>chrome://apps</code> öffnen → Rechtsklick auf „Lead-Briefing“ → <b className="text-foreground">„App beim Anmelden starten“</b>.</li>
+            </ol>
           </div>
 
           <details className="rounded-lg border p-3 text-sm">
